@@ -266,6 +266,16 @@ cinema4d-mcp/
 - **Mid Term**: Add conditional handling for missing MoGraph and Field APIs
 - **Long Term**: Consider optional legacy plugin module for R23–S26 support if demand arises
 
+### Planned: ML Training Data Generation
+
+The longer-term goal for this plugin is to support **automatic generation of input datasets for machine learning** based on Cinema 4D scenes and interactions. This will include:
+
+- Capturing structured logs of user actions, object states and scene snapshots.
+- Exporting curated sequences as reproducible training examples (e.g. JSON/npz datasets).
+- Providing configuration hooks for different ML use cases (e.g. camera path prediction, layout suggestions, parameter tuning).
+
+The `MLdataGEN` branch will be used as the staging area for experiments and API design before stabilizing a public tool interface.
+
 ## Recent Fixes
 
 - Context Awareness: Implemented robust object tracking using GUIDs. Commands creating objects return context (guid, actual_name, etc.). Subsequent commands correctly use GUIDs passed by the test harness/server to find objects reliably.
