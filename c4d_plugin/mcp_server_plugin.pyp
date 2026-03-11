@@ -327,6 +327,8 @@ class C4DSocketServer(threading.Thread):
                             response = self.handle_render_frame(command)
                         elif command_type == "render_preview":
                             response = self.handle_render_preview_base64()
+                        elif command_type == "render_quick":
+                            response = self.handle_render_quick(command)
                         elif command_type == "snapshot_scene":
                             response = self.handle_snapshot_scene(command)
                         # Camera & light handling
@@ -1583,6 +1585,120 @@ class C4DSocketServer(threading.Thread):
                 return {"error": f"Render failure: {str(e)}"}
 
         return self.execute_on_main_thread(_execute_render, _timeout=120)
+
+    def handle_render_quick(self, command):
+        """
+        Quick render optimized for ML/hand tracking data generation.
+        Uses lower resolution (default 320x240) and simpler rendering path.
+        """
+        import c4d
+        import base64
+        import os
+        import tempfile
+
+        # Get parameters with ML-friendly defaults
+        width = command.get("width", 320)
+        height = command.get("height", 240)
+        frame = command.get("frame", 0)
+        output_path = command.get("output_path", None)
+
+        self.log(f"[C4D QUICK] render_quick: {width}x{height} frame={frame}")
+
+        def _execute_quick_render():
+            try:
+                doc = c4d.documents.GetActiveDocument()
+                if not doc:
+                    return {"error": "No active document"}
+
+                # Check for active camera
+                if not doc.GetActiveBaseDraw().GetSceneCamera(doc):
+                    return {"error": "No active camera (create camera first)"}
+
+                # Get render settings
+                original_rd = doc.GetActiveRenderData()
+                if not original_rd:
+                    return {"error": "No render settings configured"}
+
+                rd_clone = original_rd.GetClone(c4d.COPYFLAGS_NONE)
+                if not rd_clone:
+                    return {"error": "RenderData clone failed"}
+
+                try:
+                    doc.InsertRenderData(rd_clone)
+                    doc.SetActiveRenderData(rd_clone)
+
+                    # Configure for quick render
+                    settings = rd_clone.GetData()
+                    settings[c4d.RDATA_XRES] = width
+                    settings[c4d.RDATA_YRES] = height
+                    settings[c4d.RDATA_FRAMESEQUENCE] = (
+                        c4d.RDATA_FRAMESEQUENCE_CURRENTFRAME
+                    )
+                    # Use standard renderer for speed
+                    settings[c4d.RDATA_RENDERENGINE] = c4d.RDATA_RENDERENGINE_STANDARD
+
+                    # Quick render flags
+                    render_flags = (
+                        c4d.RENDERFLAGS_EXTERNAL
+                        | c4d.RENDERFLAGS_SHOWERRORS
+                        | c4d.RENDERFLAGS_NODOCUMENTCLONE
+                    )
+
+                    # Create bitmap
+                    bmp = c4d.bitmaps.MultipassBitmap(width, height, c4d.COLORMODE_RGB)
+                    bmp.AddChannel(True, True)
+
+                    # Set frame
+                    doc.SetTime(c4d.BaseTime(frame, doc.GetFps()))
+                    doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
+
+                    # Render
+                    result = c4d.documents.RenderDocument(
+                        doc, settings, bmp, render_flags
+                    )
+                    if result != c4d.RENDERRESULT_OK:
+                        return {
+                            "error": f"Render failed: {self._render_code_to_str(result)}"
+                        }
+
+                    # If output_path provided, save to file
+                    if output_path:
+                        if not bmp.Save(output_path, c4d.FILTER_PNG):
+                            return {"error": f"Failed to save to: {output_path}"}
+                        return {
+                            "success": True,
+                            "file_path": output_path,
+                            "width": width,
+                            "height": height,
+                            "frame": frame,
+                        }
+
+                    # Otherwise return base64
+                    mem_file = c4d.storage.MemoryFileStruct()
+                    mem_file.SetMemoryWriteMode()
+                    if bmp.Save(mem_file, c4d.FILTER_PNG) != c4d.IMAGERESULT_OK:
+                        return {"error": "PNG encoding failed"}
+
+                    data, _ = mem_file.GetData()
+                    return {
+                        "success": True,
+                        "image_base64": f"data:image/png;base64,{base64.b64encode(data).decode()}",
+                        "width": width,
+                        "height": height,
+                        "frame": frame,
+                    }
+
+                finally:
+                    if rd_clone:
+                        rd_clone.Remove()
+                    if "bmp" in locals():
+                        bmp.FlushAll()
+                    c4d.EventAdd()
+
+            except Exception as e:
+                return {"error": f"Quick render failure: {str(e)}"}
+
+        return self.execute_on_main_thread(_execute_quick_render, _timeout=60)
 
     def _render_code_to_str(self, code):
         """Convert Cinema4D render result codes to human-readable strings"""

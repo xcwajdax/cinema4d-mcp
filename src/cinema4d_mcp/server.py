@@ -1077,6 +1077,60 @@ async def render_preview(
 
 
 @mcp.tool()
+async def render_quick(
+    width: Optional[int] = 320,
+    height: Optional[int] = 240,
+    frame: Optional[int] = None,
+    output_path: Optional[str] = None,
+    ctx: Context = None,
+) -> str:
+    """
+    Quick render from current view (no Picture Viewer) - optimized for hand tracking/ML data generation.
+    Returns base64-encoded image or saves to file.
+
+    Args:
+        width: Render width in pixels (default: 320)
+        height: Render height in pixels (default: 240)
+        frame: Optional frame number to render
+        output_path: Optional path to save the image file
+    """
+    async with c4d_connection_context() as connection:
+        if not connection.connected:
+            return "❌ Not connected to Cinema 4D"
+
+        # Prepare command
+        command = {"command": "render_quick"}
+
+        if width:
+            command["width"] = width
+        if height:
+            command["height"] = height
+        if frame is not None:
+            command["frame"] = frame
+        if output_path:
+            command["output_path"] = output_path
+
+        logger.info(f"Sending render_quick command with parameters: {command}")
+
+        # Send command to Cinema 4D
+        response = send_to_c4d(connection, command)
+
+        if "error" in response:
+            return f"❌ Error: {response['error']}"
+
+        # If output_path was provided, return file info
+        if output_path and response.get("file_path"):
+            return f"✅ Quick render saved to: {response.get('file_path')}"
+
+        # Otherwise return base64 image data
+        if "image_base64" not in response and "image_data" not in response:
+            return "❌ Error: No image data returned from Cinema 4D"
+
+        # Return the raw response with image data
+        return response
+
+
+@mcp.tool()
 async def snapshot_scene(
     file_path: Optional[str] = None, include_assets: bool = False, ctx: Context = None
 ) -> str:
