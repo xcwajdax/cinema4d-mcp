@@ -329,6 +329,8 @@ class C4DSocketServer(threading.Thread):
                             response = self.handle_render_preview_base64()
                         elif command_type == "snapshot_scene":
                             response = self.handle_snapshot_scene(command)
+                        elif command_type == "export_obj":
+                            response = self.handle_export_obj(command)
                         # Camera & light handling
                         elif command_type == "create_camera":
                             response = self.handle_create_camera(command)
@@ -2322,6 +2324,115 @@ class C4DSocketServer(threading.Thread):
             "render": render_info,
         }
 
+    def handle_export_obj(self, command):
+        """Export object(s) to OBJ format using manual mesh extraction.
+
+        This bypasses the broken C4D OBJ exporter plugin by reading mesh data
+        directly via GetAllPoints() / GetAllPolygons() and writing OBJ manually.
+
+        Args:
+            command: dict with 'object_name' (or 'name'), 'output_path' (optional),
+                     'guid' (or any identifier that find_object_by_name accepts)
+
+        Returns:
+            dict with success/error and file path
+        """
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        identifier = command.get("object_name") or command.get("name") or command.get("guid")
+        if not identifier:
+            return {"error": "No object identifier provided (object_name, name, or guid)"}
+
+        use_guid = False
+        if command.get("guid") or (isinstance(identifier, str) and "-" in identifier and len(identifier) > 30):
+            use_guid = True
+
+        obj = self.find_object_by_name(doc, identifier, use_guid=use_guid)
+        if obj is None:
+            search_type = "GUID" if use_guid else "Name"
+            return {"error": f"Object '{identifier}' (searched by {search_type}) not found."}
+
+        output_path = command.get("output_path")
+        if not output_path:
+            doc_path = doc.GetDocumentPath()
+            if doc_path:
+                output_path = os.path.join(doc_path, f"{obj.GetName()}_export.obj")
+            else:
+                output_path = os.path.join(os.path.expanduser("~"), f"{obj.GetName()}_export.obj")
+
+        self.log(f"[C4D EXPORT] Exporting '{obj.GetName()}' to: {output_path}")
+
+        def export_obj_thread():
+            try:
+                mesh = None
+                if obj.CheckType(c4d.Opolygon):
+                    mesh = obj
+                else:
+                    mesh = obj.GetDeformCache()
+                    if mesh is None:
+                        mesh = obj.GetCache()
+
+                if mesh is None:
+                    return {"error": f"Object '{obj.GetName()}' has no mesh geometry (generator may need cache). Try rendering first."}
+
+                if not hasattr(mesh, "GetPointCount") or not hasattr(mesh, "GetPolygonCount"):
+                    return {"error": f"Object '{obj.GetName()}' mesh type doesn't support point/polygon access."}
+
+                points = mesh.GetAllPoints()
+                polys = mesh.GetAllPolygons()
+                point_count = len(points)
+                poly_count = len(polys)
+
+                if point_count == 0:
+                    return {"error": f"Object '{obj.GetName()}' has 0 vertices."}
+
+                self.log(f"[C4D EXPORT] Mesh: {point_count} points, {poly_count} polygons")
+
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                with open(output_path, "w", encoding="utf-8") as f:
+                    f.write(f"# Wavefront OBJ export from Cinema 4D MCP\n")
+                    f.write(f"# Object: {obj.GetName()}\n")
+                    f.write(f"# Points: {point_count}\n")
+                    f.write(f"# Polygons: {poly_count}\n\n")
+
+                    for p in points:
+                        f.write(f"v {p.x:.6f} {p.y:.6f} {p.z:.6f}\n")
+
+                    f.write(f"\n# {point_count} vertices\n")
+
+                    quad_count = 0
+                    for poly in polys:
+                        if poly.d != poly.c:
+                            quad_count += 1
+                            f.write(f"f {poly.a+1} {poly.b+1} {poly.c+1}\n")
+                            f.write(f"f {poly.c+1} {poly.d+1} {poly.a+1}\n")
+                        else:
+                            f.write(f"f {poly.a+1} {poly.b+1} {poly.c+1}\n")
+
+                    f.write(f"\n# {poly_count} faces ({quad_count} quads split to triangles)\n")
+
+                file_size = os.path.getsize(output_path)
+                self.log(f"[C4D EXPORT] Done: {output_path} ({file_size} bytes)")
+
+                return {
+                    "success": True,
+                    "output_path": output_path,
+                    "file_size": file_size,
+                    "points": point_count,
+                    "polygons": poly_count,
+                    "quads_split": quad_count,
+                }
+
+            except Exception as e:
+                tb = traceback.format_exc()
+                self.log(f"[C4D EXPORT] Error: {str(e)}\n{tb}")
+                return {"error": f"Export failed: {str(e)}"}
+
+        result = self.execute_on_main_thread(export_obj_thread, _timeout=60)
+        return result
+
     def handle_set_keyframe(self, command):
         """Set a keyframe on an object, supporting both GUID and name lookup."""
         doc = c4d.documents.GetActiveDocument()
@@ -3088,9 +3199,10 @@ class C4DSocketServer(threading.Thread):
                 return {"error": f"Error loading scene: {str(e)}"}
 
         # Execute the load function on the main thread with extended timeout
-        result = self.execute_on_main_thread(
-            load_scene_on_main_thread, file_path, _timeout=60
-        )
+                # NOTE: args must be a tuple to avoid string being unpacked as individual chars
+                result = self.execute_on_main_thread(
+                    load_scene_on_main_thread, args=(file_path,), _timeout=60
+                )
         return result
 
     def handle_execute_python(self, command):
@@ -3139,7 +3251,7 @@ class C4DSocketServer(threading.Thread):
         from io import StringIO
 
         # Execute the code on the main thread
-        def execute_code():
+        def _exec_python_script():
             # Save original stdout
             original_stdout = sys.stdout
             # Create a StringIO object to capture output
@@ -3222,7 +3334,7 @@ class C4DSocketServer(threading.Thread):
                 string_io.close()
 
         # Execute on main thread with extended timeout
-        result = self.execute_on_main_thread(execute_code, _timeout=30)
+        result = self.execute_on_main_thread(_exec_python_script, _timeout=30)
 
         # Check for empty output and add warning
         if result.get("success") and not result.get("output").strip():
