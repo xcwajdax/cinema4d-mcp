@@ -7,9 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Business-card editing commands** — six new socket commands that let
+  an LLM (or any MCP client) edit a typical "wizytowka" scene without
+  hand-rolling `execute_python` boilerplate. All are atomic: a single
+  `StartUndo` / `EndUndo` per call so the user can roll back the whole
+  edit in one Ctrl+Z.
+  - `set_text(object_name, text)` — set the string content of a
+    single MoGraph Text (type 1019268).
+  - `set_texts(updates=[{name, text}, ...])` — batch-update several
+    MoGraph Text objects in one atomic Undo group.
+  - `get_text(object_name)` — read the current string.
+  - `list_texts()` — return `name -> text` for every MoGraph Text in
+    the active document.
+  - `set_bitmap(object_name?, png_path)` — set `BITMAPSHADER_FILENAME`
+    on a Shader Effector's inner Bitmap Shader. `object_name` is
+    optional; if omitted, the first Shader Effector containing a
+    Bitmap Shader is used.
+  - `update_business_card(png_path?, texts?)` — one-shot: set the QR
+    bitmap and update any number of texts in a single call.
+- `CHANGELOG.md`, `ROADMAP.md`, `CONTRIBUTING.md` — project documentation.
+- GitHub issue templates (`bug_report.md`, `feature_request.md`).
+- Expanded `README.md` troubleshooting section with the splash-screen
+  workaround and `execute_python` sandbox limits.
+
 ### Fixed
 
-- **`load_scene` three critical bugs on Cinema 4D R2025+**:
+- **`load_scene` three critical bugs on Cinema 4D R2025+`**:
   - `args=file_path` unpacked the path string char-by-char into positional
     arguments, causing `takes 1 positional argument but N were given` for any
     path longer than one character. Wrapped in `args=(file_path,)`.
@@ -18,16 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     to `c4d.SCENEFILTER_OBJECTS`.
   - `InsertBaseDocument(new_doc)` was a duplicate insert that crashed C4D on
     the second `load_scene` call in a session. Removed.
-
-### Added
-
-- `CHANGELOG.md` (this file).
-- `ROADMAP.md` documenting current direction and known gaps.
-- `CONTRIBUTING.md` with development setup, plugin reload workflow and
-  C4D 2025+ API quirks.
-- GitHub issue templates (`bug_report.md`, `feature_request.md`).
-- Expanded `README.md` troubleshooting section with the splash-screen
-  workaround and `execute_python` sandbox limits.
 
 ## [0.1.0] — 2025-04-30
 

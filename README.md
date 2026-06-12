@@ -324,6 +324,43 @@ cinema4d-mcp/
 - `add_effector`: Add a MoGraph Effector (Random, Plain, etc.). ✅
 - `apply_mograph_fields`: Add and link a MoGraph Field to objects. ✅
 
+### Business-card editing
+
+For scenes that combine MoGraph Text (type 1019268) objects with a
+Shader Effector wrapping a Bitmap Shader — the typical "wizytowka"
+template — these commands let an LLM swap the QR bitmap and rewrite
+all of the contact text in one call, atomically, with a single Undo
+group.
+
+- `list_texts`: Return `{name: text}` for every MoGraph Text in the active document. ✅
+- `get_text(object_name)`: Read the string content of a single MoGraph Text. ✅
+- `set_text(object_name, text)`: Set the string content of a single MoGraph Text. ✅
+- `set_texts(updates=[{name, text}, ...])`: Batch-update several MoGraph Text objects in one atomic Undo group. ✅
+- `set_bitmap(object_name?, png_path)`: Set `BITMAPSHADER_FILENAME` on a Shader Effector's inner Bitmap Shader. `object_name` defaults to the first Shader Effector with a Bitmap Shader. ✅
+- `update_business_card(png_path?, texts?)`: One-shot: set the QR bitmap and update any number of texts, all in a single Undo group. ✅
+
+The `texts` dict uses the MoGraph Text object name as key
+(`TYTUL`, `TEL`, `ADRESWWW`, etc.) and the new string as value. Example
+atomic one-shot edit:
+
+```json
+{
+  "command": "update_business_card",
+  "png_path": "C:/qr/new_qr.png",
+  "texts": {
+    "TYTUL": "TOPKEK
+\n",
+    "TEL": "+48 784 997 575",
+    "ADRESWWW": "www.topkek.info"
+  }
+}
+```
+
+The LLM can build this same call from a single prompt like "set the
+phone to +48 100 200 300" by first calling `list_texts` to discover
+the current text object names, then sending `update_business_card`
+with just the changed fields.
+
 ### Dynamics & Physics
 
 - `create_soft_body`: Add a Soft Body tag to an object. ✅

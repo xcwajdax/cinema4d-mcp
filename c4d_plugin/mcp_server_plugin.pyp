@@ -349,6 +349,19 @@ class C4DSocketServer(threading.Thread):
                             response = self.handle_create_soft_body(command)
                         elif command_type == "apply_dynamics":
                             response = self.handle_apply_dynamics(command)
+                        # Business-card editing helpers
+                        elif command_type == "set_text":
+                            response = self.handle_set_text(command)
+                        elif command_type == "set_texts":
+                            response = self.handle_set_texts(command)
+                        elif command_type == "get_text":
+                            response = self.handle_get_text(command)
+                        elif command_type == "list_texts":
+                            response = self.handle_list_texts(command)
+                        elif command_type == "set_bitmap":
+                            response = self.handle_set_bitmap(command)
+                        elif command_type == "update_business_card":
+                            response = self.handle_update_business_card(command)
                         elif command_type == "get_action_log":
                             response = self.handle_get_action_log(command)
                         elif command_type == "export_action_log":
@@ -1715,6 +1728,286 @@ class C4DSocketServer(threading.Thread):
             9: "IO error",
         }
         return codes.get(code, f"Unknown error ({code})")
+
+    # =========================================================================
+    # Business-card editing helpers (text + bitmap)
+    # =========================================================================
+    # These are used to drive a typical "wizytowka" scene: several MoGraph
+    # Text objects plus a Shader Effector wrapping a Bitmap Shader. They run
+    # in a single execute_on_main_thread call so they fit inside the 15s
+    # timeout and get a single Undo group.
+    #
+    # Key C4D 2025+ facts these handlers rely on:
+    #   - MoGraph Text (type 1019268) string content lives in BaseContainer
+    #     key 2111 (not in a child SplineText).
+    #   - Shader Effector's inner Bitmap Shader is reachable via
+    #     effector.GetFirstShader() and its filename via BITMAPSHADER_FILENAME.
+    # =========================================================================
+
+    def _find_by_name(self, root, name):
+        """Depth-first search by exact object name (returns first match)."""
+        if root is None:
+            return None
+        if root.GetName() == name:
+            return root
+        found = self._find_by_name(root.GetDown(), name)
+        if found is not None:
+            return found
+        return self._find_by_name(root.GetNext(), name)
+
+    def _find_shader_with_bitmap(self, root):
+        """Return (effector, bitmap_shader) for the first Shader Effector
+        (type 1018561) that contains a Bitmap Shader (type 5833)."""
+        stack = [root]
+        while stack:
+            op = stack.pop()
+            if op is None:
+                continue
+            if op.GetType() == 1018561:
+                sh = op.GetFirstShader()
+                if sh is not None and sh.GetType() == 5833:
+                    return op, sh
+            stack.append(op.GetDown())
+            stack.append(op.GetNext())
+        return None, None
+
+    def _set_text_atomic(self, doc, name_to_text):
+        """Apply a list of (name, text) updates inside a single Undo group.
+
+        Returns a dict {name: ok_or_error_msg} for each requested update.
+        """
+        results = {}
+        doc.StartUndo()
+        try:
+            for name, text in name_to_text.items():
+                obj = self._find_by_name(doc.GetFirstObject(), name)
+                if obj is None or obj.GetType() != 1019268:
+                    results[name] = {"ok": False, "error": f"MoGraph Text '{name}' not found"}
+                    continue
+                doc.AddUndo(c4d.UNDOTYPE_CHANGE, obj)
+                obj[2111] = text  # string content
+                results[name] = {"ok": True, "text": text}
+        finally:
+            doc.EndUndo()
+        return results
+
+    def _set_bitmap_atomic(self, doc, object_name, png_path):
+        """Update BITMAPSHADER_FILENAME inside the named Shader Effector
+        (or the first Shader Effector containing a Bitmap Shader if no
+        name is given)."""
+        if object_name:
+            eff = self._find_by_name(doc.GetFirstObject(), object_name)
+            if eff is None or eff.GetType() != 1018561:
+                return {"ok": False, "error": f"Shader Effector '{object_name}' not found"}
+            bmp = eff.GetFirstShader()
+        else:
+            eff, bmp = self._find_shader_with_bitmap(doc.GetFirstObject())
+        if bmp is None or bmp.GetType() != 5833:
+            return {"ok": False, "error": "No Bitmap Shader (type 5833) found in target effector"}
+        doc.AddUndo(c4d.UNDOTYPE_CHANGE, bmp)
+        bmp[c4d.BITMAPSHADER_FILENAME] = png_path
+        return {"ok": True, "object": eff.GetName() if eff else None, "png_path": png_path}
+
+    def handle_set_text(self, command):
+        """Set the string content of a single MoGraph Text object.
+
+        JSON keys: object_name (str, required), text (str, required).
+        """
+        name = command.get("object_name") or command.get("name")
+        text = command.get("text")
+        if not name or text is None:
+            return {"error": "Both 'object_name' and 'text' are required."}
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            return self._set_text_atomic(doc, {name: text})
+
+        try:
+            res = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"set_text failed: {e}"}
+        if not res or not isinstance(res, dict):
+            return {"error": "Plugin returned no result"}
+        entry = res.get(name, {"ok": False, "error": "missing"})
+        if not entry.get("ok"):
+            return {"error": entry.get("error", "unknown")}
+        c4d.EventAdd()
+        return {"success": True, "object": name, "text": entry.get("text")}
+
+    def handle_set_texts(self, command):
+        """Batch set the string content of multiple MoGraph Text objects
+        in one atomic Undo group.
+
+        JSON keys: updates (list[{name, text}], required).
+        """
+        updates = command.get("updates")
+        if not updates or not isinstance(updates, list):
+            return {"error": "'updates' must be a non-empty list of {name, text} dicts."}
+        pairs = {}
+        bad = []
+        for u in updates:
+            n = u.get("name") or u.get("object_name")
+            t = u.get("text")
+            if not n or t is None:
+                bad.append(u)
+                continue
+            pairs[n] = t
+        if not pairs:
+            return {"error": "No valid name/text pairs in 'updates'."}
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            return self._set_text_atomic(doc, pairs)
+
+        try:
+            res = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"set_texts failed: {e}"}
+        if not res or not isinstance(res, dict):
+            return {"error": "Plugin returned no result"}
+        c4d.EventAdd()
+        ok = sum(1 for v in res.values() if v.get("ok"))
+        return {
+            "success": ok == len(res),
+            "applied": ok,
+            "total": len(res),
+            "results": res,
+            "rejected": bad,
+        }
+
+    def handle_get_text(self, command):
+        """Read the string content of a MoGraph Text object.
+
+        JSON keys: object_name (str, required).
+        """
+        name = command.get("object_name") or command.get("name")
+        if not name:
+            return {"error": "'object_name' is required."}
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            obj = self._find_by_name(doc.GetFirstObject(), name)
+            if obj is None:
+                return {"ok": False, "error": f"object '{name}' not found"}
+            if obj.GetType() != 1019268:
+                return {"ok": False, "error": f"'{name}' is not a MoGraph Text (type {obj.GetType()})"}
+            return {"ok": True, "name": name, "text": obj[2111]}
+
+        try:
+            res = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"get_text failed: {e}"}
+        if not res or not res.get("ok"):
+            return {"error": (res or {}).get("error", "unknown")}
+        return {"success": True, "name": res["name"], "text": res["text"]}
+
+    def handle_list_texts(self, command):
+        """Return name -> text for every MoGraph Text (type 1019268) in
+        the active document."""
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            out = {}
+            stack = [doc.GetFirstObject()]
+            while stack:
+                op = stack.pop()
+                if op is None:
+                    continue
+                if op.GetType() == 1019268:
+                    out[op.GetName()] = op[2111]
+                stack.append(op.GetDown())
+                stack.append(op.GetNext())
+            return out
+
+        try:
+            mapping = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"list_texts failed: {e}"}
+        if not isinstance(mapping, dict):
+            return {"error": "Plugin returned no result"}
+        return {"success": True, "texts": mapping, "count": len(mapping)}
+
+    def handle_set_bitmap(self, command):
+        """Set BITMAPSHADER_FILENAME on a Shader Effector's inner Bitmap.
+
+        JSON keys: object_name (str, optional; defaults to the first
+        Shader Effector with a Bitmap Shader), png_path (str, required).
+        """
+        png_path = command.get("png_path")
+        if not png_path:
+            return {"error": "'png_path' is required."}
+        object_name = command.get("object_name")
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            doc.StartUndo()
+            try:
+                return self._set_bitmap_atomic(doc, object_name, png_path)
+            finally:
+                doc.EndUndo()
+
+        try:
+            res = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"set_bitmap failed: {e}"}
+        if not res or not res.get("ok"):
+            return {"error": (res or {}).get("error", "unknown")}
+        c4d.EventAdd()
+        return {"success": True, **res}
+
+    def handle_update_business_card(self, command):
+        """One-shot: set the QR bitmap and update any number of texts, all
+        inside a single Undo group so the user can roll back atomically.
+
+        JSON keys: png_path (str, optional), texts (dict[name, str], optional).
+        At least one of the two must be provided.
+        """
+        png_path = command.get("png_path")
+        texts = command.get("texts") or {}
+        if not png_path and not texts:
+            return {"error": "Provide at least one of 'png_path' or 'texts'."}
+        if texts and not isinstance(texts, dict):
+            return {"error": "'texts' must be a dict of {object_name: text}."}
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            return {"error": "No active document"}
+
+        def _run():
+            doc.StartUndo()
+            report = {"bitmap": None, "texts": {}}
+            try:
+                if png_path:
+                    eff = command.get("object_name")
+                    report["bitmap"] = self._set_bitmap_atomic(doc, eff, png_path)
+                if texts:
+                    report["texts"] = self._set_text_atomic(doc, texts)
+            finally:
+                doc.EndUndo()
+            return report
+
+        try:
+            report = self.execute_on_main_thread(_run)
+        except Exception as e:
+            return {"error": f"update_business_card failed: {e}"}
+        if not isinstance(report, dict):
+            return {"error": "Plugin returned no result"}
+        c4d.EventAdd()
+        bm_ok = report.get("bitmap") is None or report["bitmap"].get("ok", False)
+        tx_ok = all(v.get("ok", False) for v in report.get("texts", {}).values())
+        return {
+            "success": bm_ok and tx_ok,
+            "report": report,
+        }
 
     def handle_modify_object(self, command):
         """Handle modify_object command with full property support, GUID option, and Camera params."""
