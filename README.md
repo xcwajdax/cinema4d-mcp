@@ -171,6 +171,93 @@ This test harness is particularly useful for:
    npx @modelcontextprotocol/inspector uv --directory /Users/username/cinema4d-mcp run cinema4d-mcp
    ```
 
+### Cinema 4D 2025+ known issues
+
+#### Plugin never loads / socket port 5555 is not listening
+
+**Symptom:** `Cinema 4D` process is running, but the MCP socket
+(`127.0.0.1:5555`) refuses connections. Restarting C4D does not help.
+
+**Cause:** The Cinema 4D start page / welcome screen / "Open Recent"
+modal blocks the Python plugin from loading. The plugin only finishes
+init once that modal is dismissed.
+
+**Fix:**
+1. Open Cinema 4D manually once.
+2. `Edit > Preferences > Interface` (or `Program > Preferences` on macOS).
+3. Uncheck **"Open Start Page on Launch"** (name may vary: "Show
+   Welcome Screen", "Show Splash Screen", "Open Recent on Launch").
+4. Save the preferences and restart Cinema 4D.
+
+The plugin will now load and the socket will be open before the
+welcome screen would normally appear.
+
+#### `load_scene` returns success but the scene is empty
+
+**Fixed in the latest commit on `fix/c4d2025-bugs`.** Earlier
+versions used `c4d.SCENEFILTER_NONE`, which loads the document but
+strips every object from it. After upgrading, scenes load with all
+geometry, materials and tags intact.
+
+#### "takes 1 positional argument but N were given" on `load_scene`
+
+**Fixed.** The wrapper was passing the path string as a positional
+arg, which Python unpacked char-by-char. The fix wraps the path in
+a one-element tuple: `args=(file_path,)`.
+
+#### `execute_python` returns "Banned keyword found in code: import os"
+
+The plugin's `execute_python` command runs user code in a restricted
+sandbox. `import os` is blocked.
+
+**Workaround:** Use `c4d.storage` for filesystem checks, or do the
+file-existence check in the host Python and pass the result in as a
+string variable.
+
+#### `execute_python` returns "Execution on main thread timed out after 15s"
+
+The plugin enforces a 15-second timeout on user Python. Cancellable
+in the wrapper by naming your function anything that does **not**
+contain the word `execute` (the wrapper's regex `if "execute" in
+func.__name__` opts a function into the timeout).
+
+**Workaround:** Move the long-running work to a script file on disk
+and shell out from inside the timed function, or split into multiple
+shorter `execute_python` calls.
+
+#### `get_scene_info` returns `NoneType GetDocumentName` after `save_scene`
+
+**Known issue, partial fix in 0.1.x.** Calling `save_scene` can lose
+the active-document reference, after which `get_scene_info` and
+`list_objects` return `NoneType` errors until Cinema 4D is restarted.
+Workaround: drive everything through a single `execute_python` call —
+it sets the active document explicitly via
+`c4d.documents.SetActiveDocument(...)`.
+
+#### Generators return no geometry
+
+`Cloner`, `GridArray`, `Plain Effector` and other MoGraph objects
+return empty `GetAllPoints()` until the cache is built. Always read
+geometry from `obj.GetCache() or obj.GetDeformCache()` rather than
+the object itself.
+
+```python
+mesh = obj.GetObject()  # or op.GetDown()
+cache = mesh.GetCache() or mesh.GetDeformCache()
+if cache is None:
+    # nothing baked yet
+    return
+pts = cache.GetAllPoints()
+polys = cache.GetAllPolygons()
+```
+
+#### Cloner Grid mode disappeared in C4D 2025
+
+`MGCLONER_MODE` no longer has a "Grid" value in MoGraph 2. The valid
+modes are `Cluster`, `Iterate`, `Random`, `Blend`, `Sort`. For an
+N×N grid of clones in R2025+, use the separate `GridArray` motion
+generator.
+
 ## Project File Structure
 
 ```
