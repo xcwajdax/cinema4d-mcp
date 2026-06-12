@@ -3180,17 +3180,21 @@ class C4DSocketServer(threading.Thread):
         # Define function to execute on main thread
         def load_scene_on_main_thread(file_path):
             try:
-                # Load the document
-                new_doc = c4d.documents.LoadDocument(file_path, c4d.SCENEFILTER_NONE)
+                # Load the document.
+                # BUGFIX: SCENEFILTER_NONE in C4D 2025 returns a document with
+                # GetFirstObject() == None (no objects/materials loaded).
+                # Use SCENEFILTER_OBJECTS so the document contains scene contents.
+                new_doc = c4d.documents.LoadDocument(file_path, c4d.SCENEFILTER_OBJECTS)
                 if not new_doc:
                     return {"error": f"Failed to load document from {file_path}"}
 
                 # Set the new document as active
                 c4d.documents.SetActiveDocument(new_doc)
 
-                # Add the document to the documents list
-                # (only needed if the document wasn't loaded by the document manager)
-                c4d.documents.InsertBaseDocument(new_doc)
+                # NOTE: InsertBaseDocument is intentionally NOT called here.
+                # LoadDocument already returns a document that is part of the
+                # document list; calling InsertBaseDocument causes a duplicate-
+                # ID crash on the second load_scene call in a C4D session.
 
                 # Update Cinema 4D
                 c4d.EventAdd()
@@ -3203,9 +3207,13 @@ class C4DSocketServer(threading.Thread):
             except Exception as e:
                 return {"error": f"Error loading scene: {str(e)}"}
 
-        # Execute the load function on the main thread with extended timeout
+        # Execute the load function on the main thread with extended timeout.
+        # BUGFIX: file_path must be wrapped in a tuple. Passing a string
+        # directly unpacks it char-by-char into positional args, which causes
+        # "takes 1 positional argument but N were given" for any path longer
+        # than one character.
         result = self.execute_on_main_thread(
-            load_scene_on_main_thread, file_path, _timeout=60
+            load_scene_on_main_thread, args=(file_path,), _timeout=60
         )
         return result
 
